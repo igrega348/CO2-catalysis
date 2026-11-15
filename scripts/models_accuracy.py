@@ -17,6 +17,7 @@ num_runs: 10
 runs: null  # e.g. [0, 1, 2] to override num_runs' range
 use_existing_results: false
 max_train: null  # cap on training-set size, defaults to all triplets
+make_plots: false  # save a parity plot (true vs. predicted) of the final model on the eval set
 """
 
 import argparse
@@ -48,6 +49,22 @@ DO_NOT_EXPAND_KEYS = DO_NOT_EXPAND_KEYS | {"acquisition", "UCB_beta", "EI_refere
 N_EVAL = 10  # held-out triplets for evaluation
 N_INIT = 3  # initial training triplets
 
+
+def plot_parity(mu, var, y_eval, output_labels) -> None:
+    """Parity plot (true vs. predicted) on the held-out eval set, one panel per label."""
+    fig, axes = plt.subplots(1, len(output_labels), figsize=(5 * len(output_labels), 4))
+    for ax, label in zip(np.atleast_1d(axes), output_labels):
+        i = output_labels.index(label)
+        y_true = y_eval[:, i].cpu().numpy()
+        y_pred = mu[:, i].cpu().numpy()
+        y_std = var[:, i].sqrt().cpu().numpy()
+        ax.axline((0, 0), slope=1, c="k", ls="--", lw=0.7)
+        ax.errorbar(y_true, y_pred, yerr=y_std, fmt="o", alpha=0.5, mfc="C0", mec="white")
+        ax.set_xlabel(f"true {label}")
+        ax.set_ylabel(f"predicted {label}")
+    fig.suptitle("Eval-set parity plot (final model)")
+    fig.tight_layout()
+    plt.show()
 
 def assess_run(
     model_name: str,
@@ -117,6 +134,9 @@ def assess_run(
                 ),
             )
         )
+
+        if config.get("make_plots", False):
+            plot_parity(mu, var, y_eval, config["output_labels"])
 
     result = pd.DataFrame(records)
     result.to_csv(run_dir / "assessment.csv", index=False)
