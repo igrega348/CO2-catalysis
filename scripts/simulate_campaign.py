@@ -24,6 +24,7 @@ import torch
 import yaml
 from scipy.interpolate import LinearNDInterpolator
 import argparse
+from itertools import product
 
 from carbondriver import GDEOptimizer
 from carbondriver.loaders import (
@@ -77,7 +78,8 @@ if __name__ == "__main__":
     use_zlt = config["models"][0] in ("Ph", "GP+Ph")
 
     df, init_triplets = load_campaign_data(
-        file=data_file, sheets=config.get("sheets", None), convert_to_zlt=False
+        file=data_file, sheets=config.get("sheets", None), convert_to_zlt=False,
+        input_cols=input_labels
     )
 
     df_triplet_means = df.groupby("triplet").mean()
@@ -87,39 +89,43 @@ if __name__ == "__main__":
         z = df_triplet_means[property_name].to_numpy()
         
         # Adding 0s to the corners of the input space to avoid extrapolation
-        corners = np.array(
-            [
-                [bounds[0, 0] - eps, bounds[0, 1] - eps],
-                [bounds[0, 0] - eps, bounds[1, 1] + eps],
-                [bounds[1, 0] + eps, bounds[0, 1] - eps],
-                [bounds[1, 0] + eps, bounds[1, 1] + eps],
-            ]
-        )
+        # corners = np.array(
+        #     [
+        #         [bounds[0, 0] - eps, bounds[0, 1] - eps],
+        #         [bounds[0, 0] - eps, bounds[1, 1] + eps],
+        #         [bounds[1, 0] + eps, bounds[0, 1] - eps],
+        #         [bounds[1, 0] + eps, bounds[1, 1] + eps],
+        #     ]
+        # )
+
+        corners = np.array(list(product(*(bounds.T + np.array([-eps, eps])).tolist())))
+        
         xy = np.vstack([xy, corners])
-        z = np.hstack([z, [0, 0, 0, 0]])
+        z = np.hstack([z, np.zeros(len(corners))])
         
         lab_simulator = LinearNDInterpolator(xy, z)
-        
-        # Just plotting the interpolation surface
-        X = np.linspace(bounds[0, 0], bounds[1, 0], 300)
-        Y = np.linspace(bounds[0, 1], bounds[1, 1], 300)
-        
-        X, Y = np.meshgrid(X, Y)  # 2D grid for interpolation
-        Z = lab_simulator(X, Y)
 
-        ax = plt.axes(projection='3d')
-        ax.plot_surface(X, Y, Z, cmap='viridis', edgecolor='none')
-        ax.scatter(
-            df_triplet_means.loc[:, input_labels[0]].to_numpy(),
-            df_triplet_means.loc[:, input_labels[1]].to_numpy(),
-            df_triplet_means.loc[:, property_name].to_numpy(),
-            "ok",
-            label="input point",
-        )
-        ax.set_zlim(0, 1)
-        plt.legend()
-        # plt.axis("equal")
-        plt.show()
+        if len(input_labels) == 2:
+            # Just plotting the interpolation surface
+            X = np.linspace(bounds[0, 0], bounds[1, 0], 300)
+            Y = np.linspace(bounds[0, 1], bounds[1, 1], 300)
+            
+            X, Y = np.meshgrid(X, Y)  # 2D grid for interpolation
+            Z = lab_simulator(X, Y)
+            
+            ax = plt.axes(projection='3d')
+            ax.plot_surface(X, Y, Z, cmap='viridis', edgecolor='none')
+            ax.scatter(
+                df_triplet_means.loc[:, input_labels[0]].to_numpy(),
+                df_triplet_means.loc[:, input_labels[1]].to_numpy(),
+                df_triplet_means.loc[:, property_name].to_numpy(),
+                "ok",
+                label="input point",
+            )
+            ax.set_zlim(0, 1)
+            plt.legend()
+            # plt.axis("equal")
+            plt.show()
 
     # Simulated campaign
 
@@ -165,29 +171,23 @@ if __name__ == "__main__":
 
         ei, new_data = gde.step(new_data)
 
+        new_data = new_data.to_frame().T
+
+        new_data = new_data.loc[new_data.index.repeat(config.get("n_replicates", 1))].reset_index(drop=True)
+        
         new_data_converted = converter(new_data, "from_zlt").copy() if use_zlt else new_data.copy()
 
-        print(f"Step {i+1}: Suggested experiment:", new_data_converted)
-
+        print(f"Step {i+1}: Suggested experiment:")
+        print(new_data_converted.iloc[0])
+        
         if config.get("simulation", True):
-            new_data[property_name] = float(
-                lab_simulator(
-                    new_data_converted[input_labels[0]], new_data_converted[input_labels[1]]
-                )
-            )
-
-            # Fake duplicate
-            new_data = pd.concat([new_data.to_frame().T]*config.get("n_replicates", 1))
-            
+            new_data[property_name] = float(lab_simulator(*new_data_converted.iloc[0].to_numpy()))
         else:
-            new_data = new_data.to_frame().T
-
-            new_data = new_data.loc[new_data.index.repeat(config.get("n_replicates", 1))].reset_index(drop=True)
-            
             for i in new_data.index:
                 new_data.loc[i, property_name] = float(input(f"Result in %:")) / 100
         
-        print("Sim lab result:", new_data[property_name])
+        print("Sim lab result:")
+        print(new_data[property_name])
         print("Acquisition function value:", ei)
 
         new_data_converted[property_name] = new_data[property_name] * 100
@@ -199,4 +199,4 @@ if __name__ == "__main__":
         [pd.DataFrame(np.zeros((1, data.shape[1])), columns=data.columns), data], axis=0
     )
     data.index.name = "Sample ID"
-    data.to_excel("simulated_campaign_results.xlsx", index=True)
+    data.to_excel(config.get("run_name", "./sim_campaign") + "/simulated_campaign_results.xlsx", index=True)

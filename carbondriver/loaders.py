@@ -98,17 +98,22 @@ def load_campaign_data(
     electrode_area_cm2: float = DEFAULT_ELECTRODE_AREA_CM2,
     convert_to_zlt: bool = True,
     sheets: Optional[list[str]] = None,
+    input_cols: Optional[list[str]] = ["Hotplate temperature (catalyst)", "Ink mass"],
 ) -> pd.DataFrame:
-    """Load experimental data from Excel and compute electrode thickness.
+    """Load experimental data from Excel and compute electrode thickness. This assumes
+    the output column is "FE CO"
 
     :param file: path to Excel file (default: ./data/campaign_1.xlsx)
     :param electrode_area_cm2: active electrode area used for thickness and current density
+    :param convert_to_zlt: whether to convert ink mass to zero-electrolyte thickness
+    :param sheets: list of sheet names to read (default: all sheets)
+    :param input_cols: list of input column names to keep
     :returns:
         DataFrame with features and experimental Faradaic efficiencies
         current_density
     """
 
-    inout_cols = ["Hotplate temperature (catalyst)", "Ink mass", "FE CO"]
+    inout_cols = input_cols +  ["FE CO"]
 
     if file is None:
         file = Path("./data/campaign_1.xlsx")
@@ -129,15 +134,13 @@ def load_campaign_data(
 
     df = df.reset_index()
 
-    df = df[["Type", "Hotplate temperature (catalyst)", "Ink mass", "FE CO"]]
+    df = df[["Type"] + inout_cols]
 
-    df.loc[:, "Hotplate temperature (catalyst)"] = df.loc[
-        :, "Hotplate temperature (catalyst)"
-    ].astype(float)
+    df.loc[:, inout_cols] = df.loc[:, inout_cols].astype(float)
 
     df["FE CO"] = df["FE CO"] / 100
 
-    df["triplet"] = df.groupby(["Hotplate temperature (catalyst)", "Ink mass"]).ngroup()
+    df["triplet"] = df.groupby(input_cols).ngroup()
 
     init_triplets = df[df["Type"] == "init"]["triplet"].unique().astype(int).tolist()
 
