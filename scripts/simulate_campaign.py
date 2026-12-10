@@ -1,6 +1,8 @@
 """
 Run (or simulate) an active-learning campaign step by step, suggesting the
-next experiment and recording/plotting results as they come in.
+next experiment and recording/plotting results as they come in. This rounds the
+suggested experiments to 1 decimal place, and rounds the simulated lab results
+to 6 decimal places.
 
 Extra YAML config keys (on top of carbondriver.config.default_config):
 
@@ -13,6 +15,8 @@ input_labels: ["Hotplate temperature (catalyst)", "Ink mass"]
 bounds: [[30, 20], [150, 100]]
 simulation: true  # if false, prompt for real measurements instead of interpolating
 n_replicates: 1
+use_zlt: false
+n_experiments: 10
 """
 
 from pathlib import Path
@@ -57,6 +61,32 @@ def converter(
     return df
 
 
+def plot_sweeps(gde, new_data, gde_input_labels, gde_bounds, property_name, n_mc=10, n_pts=100):
+    """Sweep each input label (others fixed at new_data) and plot predicted FE and
+    acquisition value; with dropout each forward pass differs, so run n_mc times
+    and shade the min-max range. X-axis normalized to [0, 1] per-feature bounds."""
+
+    frac = np.linspace(0, 1, n_pts)
+    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True)
+    for sweep_idx, sweep_label in enumerate(gde_input_labels):
+        sweep_x = gde_bounds[0, sweep_idx] + frac * (gde_bounds[1, sweep_idx] - gde_bounds[0, sweep_idx]).numpy()
+        sweep_df = pd.concat([new_data.iloc[[0]]] * n_pts, ignore_index=True)
+        sweep_df[sweep_label] = sweep_x.numpy()
+
+        pred = np.stack([gde.predict(sweep_df)[0][property_name].to_numpy() for _ in range(n_mc)])
+        acq = np.stack([gde.acquisition_value(sweep_df)["acquisition"].to_numpy() for _ in range(n_mc)])
+
+        line, = ax1.plot(frac, pred.mean(axis=0), label=sweep_label)
+        ax1.fill_between(frac, pred.min(axis=0), pred.max(axis=0), alpha=0.3, color=line.get_color())
+        ax2.plot(frac, acq.mean(axis=0), color=line.get_color())
+        ax2.fill_between(frac, acq.min(axis=0), acq.max(axis=0), alpha=0.3, color=line.get_color())
+    ax1.set_ylabel(property_name)
+    ax1.legend()
+    ax2.set_ylabel("Acquisition value")
+    ax2.set_xlabel("Fraction of bounds")
+    plt.show()
+
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Simulate a campaign")
@@ -75,7 +105,7 @@ if __name__ == "__main__":
     input_labels = config.get("input_labels", ["Hotplate temperature (catalyst)", "Ink mass"])
     bounds = torch.tensor(config.get("bounds", [[30, 20], [150, 100]]), dtype=torch.float32)
     # Only the Ph and GP+Ph models expect zero-eps-thickness inputs
-    use_zlt = config["models"][0] in ("Ph", "GP+Ph")
+    use_zlt = config.get("use_zlt", False)
 
     df, init_triplets = load_campaign_data(
         file=data_file, sheets=config.get("sheets", None), convert_to_zlt=False,
@@ -88,16 +118,6 @@ if __name__ == "__main__":
         xy = df_triplet_means[input_labels].to_numpy()
         z = df_triplet_means[property_name].to_numpy()
         
-        # Adding 0s to the corners of the input space to avoid extrapolation
-        # corners = np.array(
-        #     [
-        #         [bounds[0, 0] - eps, bounds[0, 1] - eps],
-        #         [bounds[0, 0] - eps, bounds[1, 1] + eps],
-        #         [bounds[1, 0] + eps, bounds[0, 1] - eps],
-        #         [bounds[1, 0] + eps, bounds[1, 1] + eps],
-        #     ]
-        # )
-
         corners = np.array(list(product(*(bounds.T + np.array([-eps, eps])).tolist())))
         
         xy = np.vstack([xy, corners])
@@ -156,7 +176,7 @@ if __name__ == "__main__":
 
     gde = GDEOptimizer(
         config["models"][0],
-        acquisition=config["acquisition"],
+        acquisition=config.get("acquisition", "UCB"),
         config=config,
         output_dir=config.get("run_name", "./sim_campaign"),
         input_labels=gde_input_labels,
@@ -167,11 +187,14 @@ if __name__ == "__main__":
 
     new_data = starting_df.copy()
 
-    for i in range(10):
+    for i in range(config.get("n_experiments", 10)):
 
         ei, new_data = gde.step(new_data)
 
-        new_data = new_data.to_frame().T
+        new_data = new_data.to_frame().T.round(decimals=1)
+
+        if config.get("make_plots", False):
+            plot_sweeps(gde, new_data, gde_input_labels, gde_bounds, property_name)
 
         new_data = new_data.loc[new_data.index.repeat(config.get("n_replicates", 1))].reset_index(drop=True)
         
@@ -181,7 +204,7 @@ if __name__ == "__main__":
         print(new_data_converted.iloc[0])
         
         if config.get("simulation", True):
-            new_data[property_name] = float(lab_simulator(*new_data_converted.iloc[0].to_numpy()))
+            new_data[property_name] = np.round(float(lab_simulator(*new_data_converted.iloc[0].to_numpy())), decimals=6)
         else:
             for i in new_data.index:
                 new_data.loc[i, property_name] = float(input(f"Result in %:")) / 100
@@ -193,10 +216,12 @@ if __name__ == "__main__":
         new_data_converted[property_name] = new_data[property_name] * 100
         new_data_converted["Type"] = "simulated"
         data = pd.concat([data, new_data_converted], axis=0)
-
+        
     data = data.reset_index(drop=True)
     data = pd.concat(
         [pd.DataFrame(np.zeros((1, data.shape[1])), columns=data.columns), data], axis=0
     )
     data.index.name = "Sample ID"
+    output_dir = Path(config.get("run_name", "./sim_campaign"))
+    output_dir.mkdir(parents=True, exist_ok=True)
     data.to_excel(config.get("run_name", "./sim_campaign") + "/simulated_campaign_results.xlsx", index=True)
